@@ -1,0 +1,26 @@
+{
+  "name": "reverse-proxy-tunnel",
+  "version": "1.0.0",
+  "description": "Web server (static + reverse tunnel hub): clients connect via WebSocket with a key and expose their HTTP paths through it",
+  "type": "module",
+  "main": "src/client.js",
+  "exports": {
+    ".": "./src/client.js",
+    "./client": "./src/client.js",
+    "./server": "./src/server.js"
+  },
+  "bin": {
+    "reverse-proxy-tunnel": "src/cli.js"
+  },
+  "scripts": {
+    "start": "node src/cli.js server",
+    "client": "node src/cli.js client",
+    "test": "node --test test/*.test.js"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "dependencies": {
+    "ws": "^8.18.0"
+  }
+}

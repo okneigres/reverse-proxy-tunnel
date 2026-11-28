@@ -1,0 +1,32 @@
+# Example: a hub plus an app that publishes its paths through the tunnel.
+# In practice the client usually lives in a DIFFERENT compose project / on another machine and connects to wss://your-domain/_ws_tunnel.
+services:
+  tunnel:
+    image: ghcr.io/okneigres/reverse-proxy-tunnel:latest
+    restart: unless-stopped
+    ports:
+      - "8080:8080"
+    environment:
+      # a key without "=..." may use any path; "key=/a|/b" only these prefixes
+      TUNNEL_KEYS: "change-me-admin, change-me-hello=/hello|/demo"
+      ACCESS_LOG: "1"
+      # TRUST_PROXY: "1"               # when the hub sits behind nginx/traefik/caddy
+    volumes:
+      - ./public:/srv/static:ro         # static files (optional)
+
+  # Some app the hub can't reach directly
+  hello-app:
+    image: hashicorp/http-echo
+    command: ["-listen=:5678", "-text=hello from behind the tunnel"]
+
+  # Sidecar client: publishes /hello on the hub and proxies it to hello-app
+  hello-tunnel:
+    image: ghcr.io/okneigres/reverse-proxy-tunnel:latest
+    command: ["client"]
+    restart: unless-stopped
+    environment:
+      TUNNEL_URL: "ws://tunnel:8080/_ws_tunnel"   # from outside: wss://tunnel.example.com/_ws_tunnel
+      TUNNEL_KEY: "change-me-hello"
+      TUNNEL_ROUTES: "/hello"
+      TUNNEL_TARGET: "http://hello-app:5678"
+    depends_on: [tunnel, hello-app]
