@@ -66,6 +66,7 @@ export function connectTunnel(opts) {
       for (const p of pending.values()) {
          p.req.destroy();
          p.res?.destroy();
+         p.socket?.destroy();
       }
       pending.clear();
    };
@@ -105,6 +106,10 @@ export function connectTunnel(opts) {
 
       const headers = cleanHeaders(msg.headers);
       if (!opts.preserveHost) headers.host = target.host;
+      if (msg.upgrade) {
+         headers.connection = "Upgrade";
+         headers.upgrade = String(msg.upgrade);
+      }
       const basePath = target.pathname.replace(/\/$/, "");
       const lib = target.protocol === "https:" ? https : http;
 
@@ -116,10 +121,43 @@ export function connectTunnel(opts) {
          path: basePath + (msg.url || "/"),
          headers,
       });
-      pending.set(id, { req });
+      pending.set(id, { req, upgrade: !!msg.upgrade, early: [] });
+      if (msg.upgrade) req.end(); // upgrade requests carry no body; bytes after 101 go to the socket
 
       req.setTimeout(requestTimeoutMs, () => req.destroy(new Error("local request timeout")));
       req.on("error", (e) => fail(e.message));
+
+      // 101 Switching Protocols: from here on raw bytes flow both ways as body chunks.
+      req.on("upgrade", (res, socket, head) => {
+         const p = pending.get(id);
+         if (!p) return socket.destroy();
+         p.socket = socket;
+         for (const chunk of p.early.splice(0)) socket.write(chunk);
+         socket.setTimeout(0);
+         socket.setNoDelay(true);
+         send({ type: "response_start", id, status: 101, headers: res.headers });
+         const forward = (chunk) => {
+            if (ws?.readyState !== 1 || !pending.has(id)) return socket.destroy();
+            ws.send(encodeChunk(id, chunk));
+            if (ws.bufferedAmount > WS_HIGH_WATER) {
+               socket.pause();
+               const sock = ws;
+               const iv = setInterval(() => {
+                  if (sock.readyState !== 1 || sock.bufferedAmount < WS_HIGH_WATER / 2) {
+                     clearInterval(iv);
+                     socket.resume();
+                  }
+               }, 20);
+            }
+         };
+         if (head?.length) forward(head);
+         socket.on("data", forward);
+         socket.on("error", (e) => fail(e.message));
+         socket.on("close", () => {
+            if (!pending.delete(id)) return;
+            send({ type: "response_end", id });
+         });
+      });
 
       req.on("response", (res) => {
          const p = pending.get(id);
@@ -153,7 +191,9 @@ export function connectTunnel(opts) {
       if (isBinary) {
          const d = decodeChunk(raw);
          const p = d && pending.get(d.id);
-         if (p) p.req.write(d.chunk);
+         if (p?.socket) p.socket.write(d.chunk);
+         else if (p?.upgrade) p.early.push(d.chunk);
+         else if (p) p.req.write(d.chunk);
          return;
       }
       const msg = parseJson(raw);
@@ -172,15 +212,19 @@ export function connectTunnel(opts) {
             return;
          case "request_start":
             return startRequest(msg);
-         case "request_end":
-            pending.get(msg.id)?.req.end();
+         case "request_end": {
+            const p = pending.get(msg.id);
+            if (p?.socket) p.socket.end();
+            else if (p && !p.upgrade) p.req.end();
             return;
+         }
          case "request_abort": {
             const p = pending.get(msg.id);
             if (!p) return;
             pending.delete(msg.id);
             p.req.destroy();
             p.res?.destroy();
+            p.socket?.destroy();
             return;
          }
       }
@@ -194,7 +238,7 @@ export function connectTunnel(opts) {
       sock.on("open", () => {
          log.log(`[tunnel-client] connected to ${opts.url}`);
          armHeartbeat();
-         sock.send(JSON.stringify({ type: "register", routes: routes.map(({ method, path }) => ({ method, path })) }));
+         sock.send(JSON.stringify({ type: "register", routes: routes.map(({ method, path }) => ({ method, path })), features: ["upgrade"] }));
       });
       sock.on("ping", armHeartbeat);
       sock.on("message", onMessage);

@@ -95,9 +95,11 @@ Each client uses one WebSocket, and HTTP requests are multiplexed over it. Authe
 
 - **JSON messages:** `register`/`registered`, `request_start`/`request_end`/`request_abort`, and `response_start`/`response_end`/`response_error`.
 - **Bodies:** sent in both directions as binary frames of the form `<id>:<bytes>`, streamed, with backpressure based on `bufferedAmount`.
+- **Upgrades (WebSocket etc.):** an upgrade request travels as `request_start` with an `upgrade` field. The client opens the upgrade to its target and answers with `response_start`. On `101`, raw socket bytes flow in both directions as body frames until either side closes (`request_end`/`response_end` for half-close, `request_abort` for teardown). On any other status, the response is written to the browser and the connection is closed. The response-header timeout covers only the wait for that answer.
+- **Features:** clients list what they support in `register` (`features: ["upgrade"]`). The hub refuses upgrades with `501` for routes owned by clients that don't announce `upgrade`, so older clients keep working.
 - **Keepalive:** the server sends a ping every 25 s. The client reconnects with exponential backoff (up to 30 s) when the connection drops or no ping arrives for 70 s.
 
-Not supported: proxying WebSocket connections through the tunnel.
+WebSocket and other `Upgrade` connections are proxied through the tunnel. Route matching is the same as for plain requests.
 
 ## Development
 

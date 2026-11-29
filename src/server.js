@@ -103,16 +103,20 @@ export function createTunnelServer(opts = {}) {
 
    // ---------- HTTP side ----------
 
+   const forwardedHeaders = (req) => {
+      const headers = cleanHeaders(req.headers);
+      const remote = req.socket.remoteAddress || "";
+      headers["x-forwarded-for"] = opts.trustProxy && headers["x-forwarded-for"] ? `${headers["x-forwarded-for"]}, ${remote}` : remote;
+      if (!opts.trustProxy || !headers["x-forwarded-host"]) headers["x-forwarded-host"] = req.headers.host || "";
+      if (!opts.trustProxy || !headers["x-forwarded-proto"]) headers["x-forwarded-proto"] = req.socket.encrypted ? "https" : "http";
+      return headers;
+   };
+
    const proxy = (entry, req, res) => {
       const { conn, route } = entry;
       const id = (++reqSeq).toString(36);
 
-      const headers = cleanHeaders(req.headers);
-      const remote = req.socket.remoteAddress || "";
-      const xff = opts.trustProxy && headers["x-forwarded-for"] ? `${headers["x-forwarded-for"]}, ${remote}` : remote;
-      headers["x-forwarded-for"] = xff;
-      if (!opts.trustProxy || !headers["x-forwarded-host"]) headers["x-forwarded-host"] = req.headers.host || "";
-      if (!opts.trustProxy || !headers["x-forwarded-proto"]) headers["x-forwarded-proto"] = req.socket.encrypted ? "https" : "http";
+      const headers = forwardedHeaders(req);
 
       const p = { res, timer: null, done: false };
       conn.pending.set(id, p);
@@ -159,6 +163,78 @@ export function createTunnelServer(opts = {}) {
       return p;
    };
 
+   // ---------- Upgrade (WebSocket etc.) side ----------
+   // An upgrade travels as a request_start with `upgrade` set. The client answers with response_start
+   // (101 → raw bytes flow both ways as body chunks until either side closes; anything else → a plain
+   // HTTP response written onto the socket, then close).
+
+   const writeHead = (socket, status, headers, extra = {}) => {
+      let head = `HTTP/1.1 ${status} ${http.STATUS_CODES[status] || ""}\r\n`;
+      for (const [k, v] of Object.entries({ ...headers, ...extra })) {
+         for (const val of Array.isArray(v) ? v : [v]) {
+            if (/[\r\n]/.test(k) || /[\r\n]/.test(String(val))) continue;
+            head += `${k}: ${val}\r\n`;
+         }
+      }
+      socket.write(head + "\r\n");
+   };
+
+   const rejectUpgrade = (socket, status, text) => {
+      if (socket.destroyed) return;
+      writeHead(socket, status, { "content-type": "text/plain", "content-length": Buffer.byteLength(text), connection: "close" });
+      socket.end(text);
+   };
+
+   const proxyUpgrade = (entry, req, socket, head) => {
+      const { conn, route } = entry;
+      const id = (++reqSeq).toString(36);
+      const headers = forwardedHeaders(req);
+      const p = { socket, timer: null, done: false, headersSent: false };
+      conn.pending.set(id, p);
+
+      p.timer = setTimeout(() => {
+         if (p.done || p.headersSent) return;
+         finish(conn, id);
+         send(conn, { type: "request_abort", id });
+         rejectUpgrade(socket, 504, "Tunnel response timeout");
+      }, responseTimeoutMs);
+
+      send(conn, { type: "request_start", id, route: routeKey(route), method: req.method, url: req.url, headers, upgrade: String(req.headers.upgrade) });
+      if (head?.length) conn.ws.send(encodeChunk(id, head));
+
+      socket.setTimeout(0);
+      socket.setNoDelay(true);
+      socket.on("data", (chunk) => {
+         if (p.done || conn.ws.readyState !== 1) return;
+         conn.ws.send(encodeChunk(id, chunk));
+         if (conn.ws.bufferedAmount > WS_HIGH_WATER) {
+            socket.pause();
+            const iv = setInterval(() => {
+               if (p.done || conn.ws.readyState !== 1 || conn.ws.bufferedAmount < WS_HIGH_WATER / 2) {
+                  clearInterval(iv);
+                  socket.resume();
+               }
+            }, 20);
+         }
+      });
+      socket.on("end", () => !p.done && send(conn, { type: "request_end", id }));
+      socket.on("error", () => {});
+      socket.on("close", () => {
+         if (!p.done) {
+            finish(conn, id);
+            send(conn, { type: "request_abort", id });
+         }
+      });
+   };
+
+   const handleUpgrade = (req, socket, head) => {
+      const pathname = requestPathname(req.url);
+      const entry = isReserved(pathname) ? null : findRoute(req.method, pathname);
+      if (!entry || entry.conn.ws.readyState !== 1) return rejectUpgrade(socket, 404, "Not found");
+      if (!entry.conn.features.has("upgrade")) return rejectUpgrade(socket, 501, "Tunnel client does not support upgrades");
+      proxyUpgrade(entry, req, socket, head);
+   };
+
    const handleRequest = async (req, res) => {
       const t0 = Date.now();
       if (opts.accessLog) res.on("finish", () => log.log(`${req.method} ${req.url} ${res.statusCode} ${Date.now() - t0}ms`));
@@ -183,7 +259,8 @@ export function createTunnelServer(opts = {}) {
 
    // ---------- WebSocket side ----------
 
-   const register = (conn, rawRoutes) => {
+   const register = (conn, rawRoutes, features) => {
+      if (Array.isArray(features)) for (const f of features) conn.features.add(String(f));
       const registered = [];
       const rejected = [];
       for (const raw of Array.isArray(rawRoutes) ? rawRoutes : []) {
@@ -215,7 +292,9 @@ export function createTunnelServer(opts = {}) {
       if (isBinary) {
          const d = decodeChunk(raw);
          const p = d && conn.pending.get(d.id);
-         if (p && !p.res.destroyed) p.res.write(d.chunk);
+         if (!p) return;
+         if (p.socket) !p.socket.destroyed && p.socket.write(d.chunk);
+         else if (!p.res.destroyed) p.res.write(d.chunk);
          return;
       }
       const msg = parseJson(raw);
@@ -223,11 +302,25 @@ export function createTunnelServer(opts = {}) {
 
       switch (msg.type) {
          case "register":
-            return register(conn, msg.routes);
+            return register(conn, msg.routes, msg.features);
 
          case "response_start": {
             const p = conn.pending.get(msg.id);
-            if (!p || p.res.headersSent) return;
+            if (!p) return;
+            if (p.socket) {
+               if (p.headersSent) return;
+               p.headersSent = true;
+               clearTimeout(p.timer);
+               const status = Number(msg.status) || 502;
+               if (status === 101) writeHead(p.socket, 101, msg.headers || {});
+               else {
+                  const h = cleanHeaders(msg.headers);
+                  delete h["content-length"]; // body arrives de-chunked; the connection closes after it
+                  writeHead(p.socket, status, h, { connection: "close" });
+               }
+               return;
+            }
+            if (p.res.headersSent) return;
             clearTimeout(p.timer); // timeout only covers time-to-headers; streams (SSE etc.) may run indefinitely
             try {
                p.res.writeHead(Number(msg.status) || 200, cleanHeaders(msg.headers));
@@ -241,14 +334,18 @@ export function createTunnelServer(opts = {}) {
 
          case "response_end": {
             const p = finish(conn, msg.id);
-            if (p) p.res.end();
+            if (p?.socket) p.socket.end();
+            else if (p) p.res.end();
             return;
          }
 
          case "response_error": {
             const p = finish(conn, msg.id);
             if (!p) return;
-            if (!p.res.headersSent) p.res.writeHead(502, { "content-type": "text/plain" }).end("Tunnel client error: " + (msg.message || "unknown"));
+            if (p.socket) {
+               if (!p.headersSent) rejectUpgrade(p.socket, 502, "Tunnel client error: " + (msg.message || "unknown"));
+               else p.socket.destroy();
+            } else if (!p.res.headersSent) p.res.writeHead(502, { "content-type": "text/plain" }).end("Tunnel client error: " + (msg.message || "unknown"));
             else p.res.destroy();
             return;
          }
@@ -261,7 +358,10 @@ export function createTunnelServer(opts = {}) {
       for (const rk of conn.routes) if (routes.get(rk)?.conn === conn) routes.delete(rk);
       for (const id of [...conn.pending.keys()]) {
          const p = finish(conn, id);
-         if (!p.res.headersSent) p.res.writeHead(502, { "content-type": "text/plain" }).end("Tunnel disconnected");
+         if (p.socket) {
+            if (!p.headersSent) rejectUpgrade(p.socket, 502, "Tunnel disconnected");
+            else p.socket.destroy();
+         } else if (!p.res.headersSent) p.res.writeHead(502, { "content-type": "text/plain" }).end("Tunnel disconnected");
          else p.res.destroy();
       }
       log.log(`[tunnel] ${conn.id} disconnected (${conn.routes.size} routes dropped)`);
@@ -270,7 +370,7 @@ export function createTunnelServer(opts = {}) {
    const wss = new WebSocketServer({ noServer: true, maxPayload: 64 * 1024 * 1024 });
 
    wss.on("connection", (ws, req, key) => {
-      const conn = { id: `c${++connSeq}`, ws, key, routes: new Set(), pending: new Map(), alive: true, pingTimer: null };
+      const conn = { id: `c${++connSeq}`, ws, key, routes: new Set(), features: new Set(), pending: new Map(), alive: true, pingTimer: null };
       conns.set(conn.id, conn);
       log.log(`[tunnel] ${conn.id} connected from ${req.socket.remoteAddress}`);
 
@@ -295,7 +395,7 @@ export function createTunnelServer(opts = {}) {
    });
 
    server.on("upgrade", (req, socket, head) => {
-      if (requestPathname(req.url) !== wsPath) return socket.destroy();
+      if (requestPathname(req.url) !== wsPath) return handleUpgrade(req, socket, head);
       const key = findKey(extractKey(req));
       if (!key) {
          log.log(`[tunnel] rejected connection from ${req.socket.remoteAddress}: bad key`);

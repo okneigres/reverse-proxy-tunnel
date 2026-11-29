@@ -7,6 +7,7 @@ import path from "node:path";
 import { once } from "node:events";
 import { createTunnelServer, parseKeys } from "../src/server.js";
 import { connectTunnel } from "../src/client.js";
+import WebSocket, { WebSocketServer } from "ws";
 
 const quiet = { log() {}, error() {}, warn() {} };
 let hub, hubUrl, wsUrl, target, targetUrl, staticDir;
@@ -64,6 +65,19 @@ before(async () => {
       });
    });
    targetUrl = `http://127.0.0.1:${await listen(target)}`;
+
+   // WebSocket endpoints on the target: /ws/echo echoes (and greets with the request URL + headers), /ws/deny refuses.
+   const targetWss = new WebSocketServer({ noServer: true });
+   target.on("upgrade", (req, socket, head) => {
+      if (req.url.startsWith("/ws/deny")) {
+         socket.end("HTTP/1.1 403 Forbidden\r\nContent-Type: text/plain\r\nContent-Length: 4\r\n\r\nnope");
+         return;
+      }
+      targetWss.handleUpgrade(req, socket, head, (ws) => {
+         ws.send(JSON.stringify({ url: req.url, xfh: req.headers["x-forwarded-host"], proto: req.headers["sec-websocket-protocol"] || null }));
+         ws.on("message", (data, isBinary) => (String(data) === "bye" ? ws.close(4001, "server bye") : ws.send(data, { binary: isBinary })));
+      });
+   });
 
    hub = createTunnelServer({
       keys: parseKeys("k-all, k-only=/only|/x/y"),
@@ -178,4 +192,85 @@ test("client disconnect drops its routes; reconnect restores them", async () => 
 test("target down → 502", async () => {
    await client({ key: "k-all", routes: ["/dead"], target: "http://127.0.0.1:1" });
    assert.equal((await request(hubUrl + "/dead")).status, 502);
+});
+
+// ---------- upgrades (WebSocket through the tunnel) ----------
+
+function openWs(url, protocols) {
+   const ws = new WebSocket(url, protocols);
+   const messages = [];
+   const waiters = [];
+   ws.on("message", (data, isBinary) => {
+      const m = isBinary ? data : data.toString();
+      const w = waiters.shift();
+      w ? w(m) : messages.push(m);
+   });
+   ws.next = () => (messages.length ? Promise.resolve(messages.shift()) : new Promise((r) => waiters.push(r)));
+   return ws;
+}
+
+test("WebSocket: text, big binary, subprotocol, server-initiated close", async () => {
+   await client({ key: "k-all", routes: ["/ws"], target: targetUrl });
+   const wsHub = hubUrl.replace("http:", "ws:");
+   const ws = openWs(wsHub + "/ws/echo?room=1", ["chat.v1"]);
+   await once(ws, "open");
+   assert.equal(ws.protocol, "chat.v1");
+   const hello = JSON.parse(await ws.next());
+   assert.equal(hello.url, "/ws/echo?room=1");
+   assert.equal(hello.xfh, new URL(hubUrl).host);
+   assert.equal(hello.proto, "chat.v1");
+
+   ws.send("ping");
+   assert.equal(await ws.next(), "ping");
+
+   const big = Buffer.alloc(2 * 1024 * 1024);
+   for (let i = 0; i < big.length; i++) big[i] = i % 253;
+   ws.send(big);
+   assert.ok(big.equals(await ws.next()));
+
+   // The upgraded connection outlives the response-header timeout (400 ms).
+   await new Promise((r) => setTimeout(r, 600));
+   ws.send("still here");
+   assert.equal(await ws.next(), "still here");
+
+   ws.send("bye");
+   const [code, reason] = await once(ws, "close");
+   assert.equal(code, 4001);
+   assert.equal(reason.toString(), "server bye");
+});
+
+test("WebSocket: browser close tears down the target socket", async () => {
+   const wsHub = hubUrl.replace("http:", "ws:");
+   const ws = openWs(wsHub + "/ws/echo");
+   await once(ws, "open");
+   await ws.next();
+   ws.close(1000, "done");
+   const [code] = await once(ws, "close");
+   assert.equal(code, 1000);
+});
+
+test("WebSocket: target refusal, unknown route, legacy client", async () => {
+   const wsHub = hubUrl.replace("http:", "ws:");
+   const status = (url) =>
+      new Promise((resolve) => {
+         const ws = new WebSocket(url);
+         ws.on("unexpected-response", (_req, res) => {
+            const chunks = [];
+            res.on("data", (c) => chunks.push(c));
+            res.on("end", () => resolve({ status: res.statusCode, body: Buffer.concat(chunks).toString() }));
+         });
+         ws.on("open", () => resolve({ status: 101 }));
+         ws.on("error", () => {});
+      });
+
+   assert.deepEqual(await status(wsHub + "/ws/deny"), { status: 403, body: "nope" });
+   assert.equal((await status(wsHub + "/nothing-here")).status, 404);
+
+   // A client from before upgrade support registers without `features`: the hub must refuse, not hang.
+   const legacy = new WebSocket(wsUrl, { headers: { authorization: "Bearer k-all" } });
+   await once(legacy, "open");
+   legacy.send(JSON.stringify({ type: "register", routes: [{ method: "ALL", path: "/legacy" }] }));
+   await once(legacy, "message");
+   assert.equal((await status(wsHub + "/legacy")).status, 501);
+   legacy.close();
 });
